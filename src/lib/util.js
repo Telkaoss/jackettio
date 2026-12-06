@@ -21,7 +21,7 @@ export function sortBy(...keys){
 
 export function bytesToSize(bytes){
   const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-  if (bytes === 0) return '0 Byte';
+  if (!(bytes > 0)) return '0 Byte';
   const i = parseInt(Math.floor(Math.log(bytes) / Math.log(1024)));
   return (Math.round(bytes / Math.pow(1024, i) * 100) / 100) + ' ' + sizes[i];
 }
@@ -56,8 +56,26 @@ export function isVideo(filename){
 
 export async function promiseTimeout(promise, ms){
   const ac = new AbortController();
-  const waitPromise = setTimeout(ms, null, { signal: ac.signal }).then(() => Promise.reject(`Max execution time reached ${ms}`));
-  return Promise.race([waitPromise, promise.finally(() => {
-    ac.abort();
-  })]);
+  const waitPromise = setTimeout(ms, null, { signal: ac.signal })
+    .then(() => Promise.reject(new Error(`Max execution time reached ${ms}ms`)));
+  // The timer rejects with AbortError when the promise settles first: ignore it
+  waitPromise.catch(() => {});
+  return Promise.race([waitPromise, promise.finally(() => ac.abort())]);
+}
+
+// User config is stored in addon URLs as base64url JSON. Older URLs used base64 (btoa), still accepted.
+export function encodeUserConfig(userConfig){
+  return Buffer.from(JSON.stringify(userConfig), 'utf8').toString('base64url');
+}
+
+export function decodeUserConfig(value){
+  const buffer = Buffer.from(`${value || ''}`, 'base64');
+  let json = buffer.toString('utf8');
+  // Configs created with btoa() are latin1 encoded
+  if(json.includes('�'))json = buffer.toString('latin1');
+  const userConfig = JSON.parse(json);
+  if(!userConfig || typeof userConfig !== 'object' || Array.isArray(userConfig)){
+    throw new Error('Invalid user config');
+  }
+  return userConfig;
 }

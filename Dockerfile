@@ -9,7 +9,7 @@ COPY --chown=node:node package*.json ./
 
 USER node
 
-RUN npm install
+RUN npm ci --omit=dev
 
 COPY --chown=node:node ./src ./src
 

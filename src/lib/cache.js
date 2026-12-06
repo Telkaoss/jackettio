@@ -43,10 +43,8 @@ if (config.cacheType === 'redis') {
 export default cache;
 
 export async function clean(){
-  if (config.cacheType !== 'sqlite') {
-    console.warn('Cache clean() is only applicable for SQLite cache.');
-    return;
-  }
+  // Redis expires keys by itself
+  if (config.cacheType !== 'sqlite') return;
   console.log('Cleaning SQLite cache...');
   await cache.set('_clean', 'todo', {ttl: 1});
   await wait(3e3);
@@ -55,10 +53,7 @@ export async function clean(){
 }
 
 export async function vacuum(){
-  if (config.cacheType !== 'sqlite') {
-    console.warn('Cache vacuum() is only applicable for SQLite cache.');
-    return;
-  }
+  if (config.cacheType !== 'sqlite') return;
   console.log('Vacuuming SQLite cache database...');
   return new Promise((resolve, reject) => {
     db.serialize(() => {

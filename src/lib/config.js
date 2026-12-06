@@ -3,9 +3,9 @@ export default {
   port: parseInt(process.env.PORT || 4000),
   // https://expressjs.com/en/guide/behind-proxies.html
   trustProxy: boolOrString(process.env.TRUST_PROXY || 'loopback, linklocal, uniquelocal'),
-  // Jacket instance url
+  // Jackett instance url
   jackettUrl: process.env.JACKETT_URL || 'http://localhost:9117',
-  // Jacket API key
+  // Jackett API key
   jackettApiKey: process.env.JACKETT_API_KEY || '',
   //  The Movie Database Access Token. Configure to use TMDB rather than cinemeta.
   tmdbAccessToken: process.env.TMDB_ACCESS_TOKEN || '', 
@@ -40,7 +40,7 @@ export default {
   immulatableUserConfigKeys: commaListToArray(process.env.IMMULATABLE_USER_CONFIG_KEYS || ''),
   // Welcome message in /configure page. Markdown format
   welcomeMessage: process.env.WELCOME_MESSAGE || '',
-  // Trust the cf-connecting-ip header
+  // Trust the cf-connecting-ip header (only enable behind Cloudflare, otherwise clients can spoof their IP)
   trustCfIpHeader: (process.env.TRUST_CF_IP_HEADER || 'false') === 'true',
   // Rate limit interval in seconds to resolve stream
   rateLimitWindow: parseInt(process.env.RATE_LIMIT_WINDOW || 60 * 60),
@@ -73,8 +73,10 @@ export default {
     mediaflowProxyUrl: process.env.DEFAULT_MEDIAFLOW_PROXY_URL || '',
     mediaflowApiPassword: process.env.DEFAULT_MEDIAFLOW_API_PASSWORD || '',
     mediaflowPublicIp: process.env.DEFAULT_MEDIAFLOW_PUBLIC_IP || '',
-    useStremThru: (process.env.DEFAULT_USE_STREMTHRU || 'true') === 'true',
-    stremthruUrl: process.env.STREMTHRU_URL || 'https://stremthru.13377001.xyz',
+    // Optional StremThru instance (https://github.com/MunifTanjim/stremthru) used as a proxy for the debrid service.
+    // Your debrid API key is sent to this instance: use your own.
+    useStremThru: (process.env.DEFAULT_USE_STREMTHRU || 'false') === 'true',
+    stremthruUrl: process.env.STREMTHRU_URL || '',
     debridId: process.env.DEFAULT_DEBRID_ID || 'realdebrid'
   },
 
@@ -100,13 +102,13 @@ export default {
     {value: 'german',     emoji: '🇩🇪', iso639: 'de', pattern: 'german'},
     {value: 'english',    emoji: '🇺🇸', iso639: 'en', pattern: '(eng(lish)?)'},
     {value: 'spanish',    emoji: '🇪🇸', iso639: 'es', pattern: 'spa(nish)?'},
-    {value: 'french',     emoji: '🇫🇷', iso639: 'fr', pattern: 'fre(nch)?'},
+    {value: 'french',     emoji: '🇫🇷', iso639: 'fr', pattern: '(fre(nch)?|truefrench|vff|vfi|vf2|vfq)'},
     {value: 'dutch',      emoji: '🇳🇱', iso639: 'nl', pattern: 'dutch'},
     {value: 'italian',    emoji: '🇮🇹', iso639: 'it', pattern: 'ita(lian)?'},
     {value: 'lithuanian', emoji: '🇱🇹', iso639: 'lt', pattern: 'lithuanian'},
     {value: 'korean',     emoji: '🇰🇷', iso639: 'ko', pattern: 'korean'},
     {value: 'portuguese', emoji: '🇵🇹', iso639: 'pt', pattern: 'portuguese'},
-    {value: 'brazilian', emoji: '🇧🇷', iso639: 'pt-br', pattern: 'portuguese'},
+    {value: 'brazilian',  emoji: '🇧🇷', iso639: 'pt-BR', pattern: '(brazilian|pt br|ptbr|dublado)'},
     {value: 'russian',    emoji: '🇷🇺', iso639: 'ru', pattern: 'rus(sian)?'},
     {value: 'swedish',    emoji: '🇸🇪', iso639: 'sv', pattern: 'swedish'},
     {value: 'tamil',      emoji: '🇮🇳', iso639: 'ta', pattern: 'tamil'},
@@ -125,7 +127,7 @@ function commaListToArray(str){
 function sortCommaListToArray(str){
   return commaListToArray(str).map(sort => {
     const [key, reverse] = sort.split(':');
-    return [key.trim(), reverse.trim() == 'true'];
+    return [key.trim(), `${reverse || ''}`.trim() == 'true'];
   });
 }
 

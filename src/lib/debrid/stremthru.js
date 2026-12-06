@@ -1,29 +1,26 @@
-// Status cache to avoid unnecessary API calls
-const StatusCache = {
-  data: {},
-  set: function(hash, status) {
-    this.data[hash] = {
-      status: status,
-      timestamp: Date.now()
-    };
-  },
-  get: function(hash) {
-    const cacheEntry = this.data[hash];
-    // Cache validity duration: 5 minutes
-    if (cacheEntry && (Date.now() - cacheEntry.timestamp) < 5 * 60 * 1000) {
-      return cacheEntry.status;
-    }
-    return null;
-  },
-  clear: function() {
-    this.data = {};
-  }
+import {createHash} from 'crypto';
+import parseTorrent, {toMagnetURI} from 'parse-torrent';
+import {ERROR} from './const.js';
+
+const REQUEST_TIMEOUT_MS = 30e3;
+const CHECK_CHUNK = 50;
+const READY_STATUSES = ['cached', 'downloaded'];
+
+export const STORE_SHORT_NAMES = {
+  realdebrid: 'RD',
+  alldebrid: 'AD',
+  debridlink: 'DL',
+  premiumize: 'PM',
+  pikpak: 'PP',
+  easydebrid: 'ED',
+  offcloud: 'OC',
+  torbox: 'TB'
 };
 
-import {createHash} from 'crypto';
-import {ERROR} from './const.js';
-import {wait, isVideo} from '../util.js';
-
+/**
+ * StremThru (https://github.com/MunifTanjim/stremthru) exposes one API for many debrid services ("stores").
+ * Use your own instance: your debrid API key is sent to it.
+ */
 export default class StremThru {
 
   static id = 'stremthru';
@@ -32,586 +29,197 @@ export default class StremThru {
   static cacheCheckAvailable = true;
   static configFields = [
     {
-      type: 'text', 
-      name: 'stremthruUrl', 
-      label: `StremThru URL`, 
-      required: true, 
-      value: 'https://stremthru.13377001.xyz'
+      type: 'text',
+      name: 'stremthruUrl',
+      label: 'StremThru URL',
+      required: true,
+      value: ''
     },
     {
-      type: 'text', 
-      name: 'stremthruStore', 
-      label: `StremThru Store`, 
-      required: true, 
+      type: 'text',
+      name: 'stremthruStore',
+      label: 'StremThru Store (realdebrid, torbox, alldebrid, ...)',
+      required: true,
       value: 'realdebrid'
     },
     {
-      type: 'text', 
-      name: 'debridApiKey', 
-      label: `API Key`, 
+      type: 'text',
+      name: 'debridApiKey',
+      label: 'Store API Key',
       required: true
     }
   ];
 
   #apiKey;
-  #storeType;
+  #store;
   #baseUrl;
   #ip;
+  #sid;
 
   constructor(userConfig) {
     Object.assign(this, this.constructor);
+    if(!userConfig.stremthruUrl){
+      throw new Error('StremThru URL is not configured');
+    }
     this.#apiKey = userConfig.debridApiKey;
-    this.#storeType = userConfig.stremthruStore || 'realdebrid';
-    this.#baseUrl = userConfig.stremthruUrl || 'https://stremthru.13377001.xyz';
+    this.#store = userConfig.stremthruStore || 'realdebrid';
+    this.#baseUrl = userConfig.stremthruUrl.replace(/\/+$/, '');
     this.#ip = userConfig.ip || '';
-    
-    // Use original abbreviations for debrid services
-    const debridShortNames = {
-      'realdebrid': 'RD',
-      'alldebrid': 'AD',
-      'debridlink': 'DL',
-      'premiumize': 'PM',
-      'pikpak': 'PP',
-      'easydebrid': 'ED',
-      'offcloud': 'OC',
-      'torbox': 'TB'
-    };
-    
-    // If the store is known, use its original abbreviation, otherwise use ST
-    this.shortName = debridShortNames[this.#storeType] || 'ST';
+    this.#sid = '';
+    this.shortName = STORE_SHORT_NAMES[this.#store] || 'ST';
   }
 
-  async getTorrentsCached(torrents, isValidCachedFiles) {
-    if (!torrents || torrents.length === 0) {
-      return [];
-    }
-    
-    const hashList = torrents.map(torrent => torrent.infos.infoHash).filter(hash => hash);
-    
-    if (hashList.length === 0) {
-      return [];
-    }
-    
-    const hashGroups = [];
-    for (let i = 0; i < hashList.length; i += 50) {
-      hashGroups.push(hashList.slice(i, i + 50));
-    }
+  // Stremio id of the current request, StremThru uses it to improve its cache database
+  setStremioId(stremioId){
+    this.#sid = stremioId || '';
+  }
 
-    const cachedResults = []; // Torrents en cache à retourner
-    
-    // Assigner un statut à tous les torrents
-    for (const group of hashGroups) {
-      try {
-        const magnets = group.map(hash => `magnet:?xt=urn:btih:${hash}`);
-        const query = magnets.join(',');
-        const res = await this.#request('GET', `/magnets/check?magnet=${encodeURIComponent(query)}&client_ip=${this.#ip}&sid=${torrents[0]?.metaInfos?.stremioId || ''}`);
-        
-        if (res && res.data && res.data.items) {
-          for (const item of res.data.items) {
-            const hash = item.hash;
-            const torrent = torrents.find(t => t.infos.infoHash === hash);
-            
-            if (torrent) {
-              // Stocker le statut dans le cache
-              StatusCache.set(hash, item.status);
-              
-              // Stocker le statut pour tous les torrents
-              torrent.status = item.status;
-              
-              // Pour les torrents qui sont en cache ou téléchargés,
-              // les ajouter aux résultats
-              if (item.status === 'cached' || item.status === 'downloaded') {
-                const files = item.files.map(file => ({
-                  name: file.name,
-                  size: file.size
-                }));
+  // Cached torrents receive the list of their files in `cachedFiles`
+  async getTorrentsCached(torrents){
+    const hashes = [...new Set(torrents.map(torrent => torrent.infos.infoHash).filter(Boolean))];
+    const cached = new Map();
 
-                if (files.length > 0 && isValidCachedFiles(files)) {
-                  cachedResults.push(torrent);
-                }
-              }
-            }
-          }
-        }
-      } catch (err) {
-        console.error(`Error checking cache status: ${err.message}`);
+    for(let i = 0; i < hashes.length; i += CHECK_CHUNK){
+      const query = {
+        magnet: hashes.slice(i, i + CHECK_CHUNK).join(','),
+        client_ip: this.#ip,
+        sid: this.#sid
+      };
+      const res = await this.#request('GET', '/magnets/check', {query});
+      for(const item of res.data?.items || []){
+        if(READY_STATUSES.includes(item.status))cached.set(`${item.hash}`.toLowerCase(), item);
       }
     }
 
-    return cachedResults;
+    return torrents.filter(torrent => {
+      const item = cached.get(torrent.infos.infoHash);
+      if(!item)return false;
+      torrent.cachedFiles = (item.files || []).map(file => ({
+        name: file.name,
+        path: file.path || file.name,
+        size: file.size
+      }));
+      return true;
+    });
   }
 
-  async getProgressTorrents(torrents) {
-    // StremThru does not directly provide this information
-    // Return an empty object for each torrent
-    return torrents.reduce((progress, torrent) => {
-      progress[torrent.infos.infoHash] = {
-        percent: 0,
-        speed: 0
-      };
-      return progress;
-    }, {});
+  // StremThru does not expose the download progress
+  async getProgressTorrents(torrents){
+    return {};
   }
 
-  async getFilesFromHash(infoHash) {
+  async getFilesFromHash(infoHash){
     return this.getFilesFromMagnet(`magnet:?xt=urn:btih:${infoHash}`, infoHash);
   }
 
-  async getFilesFromMagnet(magnet, infoHash) {
+  async getFilesFromMagnet(magnet, infoHash){
+    const res = await this.#request('POST', '/magnets', {json: {magnet}, query: {client_ip: this.#ip}});
+    return this.#mapFiles(res.data);
+  }
+
+  async getFilesFromBuffer(buffer, infoHash){
+    let magnet;
     try {
-      // Add the magnet
-      const addRes = await this.#request('POST', '/magnets', {
-        body: JSON.stringify({ magnet })
-      });
-      
-      if (!addRes || !addRes.data || !addRes.data.id) {
-        console.error('Failed to add magnet');
-        return { files: [], errorType: 'not_ready' }; // Retourner un objet avec le type d'erreur
-      }
-      
-      const magnetId = addRes.data.id;
-      
-      // Vérifier immédiatement le statut du magnet
-      try {
-        const magnetInfo = await this.#request('GET', `/magnets/${magnetId}`);
-        
-        if (!magnetInfo || !magnetInfo.data) {
-          console.error('Failed to get magnet info');
-          return { files: [], errorType: 'not_ready' };
-        }
-        
-        // Si le statut est "queued" ou autre chose que "downloaded" ou "cached",
-        // renvoyer immédiatement un tableau vide
-        if (magnetInfo.data.status !== 'downloaded' && magnetInfo.data.status !== 'cached') {
-          console.log(`Magnet not ready, status: ${magnetInfo.data.status}`);
-          return { files: [], errorType: 'not_ready' };
-        }
-        
-        // Si nous arrivons ici, le magnet est prêt (downloaded ou cached)
-        if (magnetInfo.data.files && magnetInfo.data.files.length > 0) {
-          return {
-            files: magnetInfo.data.files.map(file => {
-              return {
-                name: file.name.split('/').pop(),
-                size: file.size,
-                id: `${magnetId}:${file.index}`,
-                url: '',
-                ready: true,
-                status: magnetInfo.data.status
-              };
-            })
-          };
-        } else {
-          console.error('No files found in magnet');
-          return { files: [], errorType: 'not_ready' };
-        }
-      } catch (err) {
-        console.error(`Error checking magnet status: ${err.message}`);
-        // Utiliser analyzeError pour déterminer le type d'erreur
-        const errorType = this.constructor.analyzeError(err);
-        return { files: [], errorType };
-      }
-    } catch (err) {
-      console.error(`Error getting files from magnet: ${err.message}`);
-      // Utiliser analyzeError pour déterminer le type d'erreur
-      const errorType = this.constructor.analyzeError(err);
-      return { files: [], errorType };
+      magnet = toMagnetURI(await parseTorrent(new Uint8Array(buffer)));
+    }catch(err){
+      if(!infoHash)throw err;
+      magnet = `magnet:?xt=urn:btih:${infoHash}`;
     }
+    return this.getFilesFromMagnet(magnet, infoHash);
   }
 
-  async getFilesFromBuffer(buffer, infoHash) {
-    try {
-      // Convertir le buffer en lien magnet
-      const parseTorrent = (await import('parse-torrent')).default;
-      const toMagnetURI = (await import('parse-torrent')).toMagnetURI;
-      
-      const parsedTorrent = await parseTorrent(new Uint8Array(buffer));
-      const magnet = toMagnetURI(parsedTorrent);
-      
-      console.log(`Converted torrent buffer to magnet: ${magnet}`);
-      
-      return this.getFilesFromMagnet(magnet, infoHash);
-    } catch (err) {
-      console.error(`Error converting torrent buffer to magnet: ${err.message}`);
-      
-      // Fallback to infoHash if available
-      if (infoHash) {
-        return this.getFilesFromHash(infoHash);
-      } else {
-        throw new Error('Cannot convert torrent buffer to magnet and no infoHash available');
-      }
+  async getDownload(file){
+    if(!file.ready){
+      throw new Error(ERROR.NOT_READY);
     }
+
+    let link = file.url;
+    if(!link){
+      // Refresh the magnet, the link may not have been available when the files were listed
+      const [magnetId, index] = `${file.id}`.split(':');
+      const res = await this.#request('GET', `/magnets/${encodeURIComponent(magnetId)}`, {query: {client_ip: this.#ip}});
+      link = (res.data?.files || []).find(f => `${f.index}` == index)?.link;
+    }
+
+    if(!link){
+      throw new Error(ERROR.NOT_READY);
+    }
+
+    const res = await this.#request('POST', '/link/generate', {json: {link}, query: {client_ip: this.#ip}});
+    if(!res.data?.link){
+      throw new Error('StremThru: no link generated');
+    }
+    return res.data.link;
   }
 
-  async getFilesFromTorrent(torrentInfos) {
-    // S'assurer que nous avons un lien magnet
-    let magnet = torrentInfos.magnetUrl;
-    
-    // Si nous n'avons pas de lien magnet mais que nous avons un fichier torrent, le convertir
-    if (!magnet && torrentInfos.torrentLocation) {
-      try {
-        const torrentInfosModule = await import('../torrentInfos.js');
-        const torrentBuffer = await torrentInfosModule.getTorrentFile(torrentInfos);
-        const parseTorrent = (await import('parse-torrent')).default;
-        const toMagnetURI = (await import('parse-torrent')).toMagnetURI;
-        
-        const parsedTorrent = await parseTorrent(new Uint8Array(torrentBuffer));
-        magnet = toMagnetURI(parsedTorrent);
-        
-        // Mettre à jour les infos du torrent avec le lien magnet généré
-        torrentInfos.magnetUrl = magnet;
-        
-        console.log(`Converted torrent file to magnet: ${magnet}`);
-      } catch (err) {
-        console.error(`Error converting torrent to magnet: ${err.message}`);
-        // Utiliser analyzeError pour déterminer le type d'erreur
-        const errorType = this.constructor.analyzeError(err);
-        
-        // Fallback to infoHash if available
-        if (torrentInfos.infoHash) {
-          magnet = `magnet:?xt=urn:btih:${torrentInfos.infoHash}`;
-        } else {
-          return { files: [], errorType };
-        }
-      }
-    } else if (!magnet && torrentInfos.infoHash) {
-      // Si nous n'avons pas de lien magnet mais que nous avons un infoHash, créer un lien magnet basique
-      magnet = `magnet:?xt=urn:btih:${torrentInfos.infoHash}`;
-    }
-    
-    if (!magnet) {
-      return { files: [], errorType: 'not_ready' };
-    }
-    
-    const result = await this.getFilesFromMagnet(magnet, torrentInfos.infoHash);
-    return result;
+  async getUserHash(){
+    return createHash('md5').update(`${this.#store}:${this.#apiKey}`).digest('hex');
   }
 
-  async getDownload(file) {
-    try {
-      if (!file.id || file.id === 'undefined' || !file.id.includes(':')) {
-        console.error('No valid file.id available');
-        return { notReady: true, errorType: 'not_ready', reason: 'No valid file.id' };
-      }
-
-      const [magnetId] = file.id.split(':');
-      const magnetInfo = await this.#request('GET', `/magnets/${magnetId}`);
-
-      if (!magnetInfo || !magnetInfo.data) {
-        console.error('Failed to get magnet info');
-        return { notReady: true, errorType: 'not_ready', reason: 'Failed to get magnet info' };
-      }
-
-      if (magnetInfo.data.status !== 'downloaded' && magnetInfo.data.status !== 'cached') {
-        console.log(`File not ready, status: ${magnetInfo.data.status}`);
-        return { notReady: true, errorType: 'not_ready', reason: `File not ready, status: ${magnetInfo.data.status}` };
-      }
-
-      const targetFile = magnetInfo.data.files.find(f => {
-        const fileName = f.name.split('/').pop();
-        return fileName === file.name || f.name === file.name;
-      });
-
-      if (!targetFile || !targetFile.link) {
-        console.error('File not found or link not available');
-        return { notReady: true, errorType: 'not_ready', reason: 'File not found or link not available' };
-      }
-
-      const linkRes = await this.#request('POST', '/link/generate', {
-        body: JSON.stringify({ link: targetFile.link })
-      });
-      
-      if (!linkRes || !linkRes.data || !linkRes.data.link) {
-        console.error('Failed to generate download link');
-        return { notReady: true, errorType: 'not_ready', reason: 'Failed to generate download link' };
-      }
-      
-      return linkRes.data.link;
-    } catch (err) {
-      console.error(`Error getting download link: ${err.message}`);
-      const errorType = this.constructor.analyzeError(err);
-      return { notReady: true, errorType, reason: err.message };
+  #mapFiles(magnet){
+    if(!magnet?.files?.length){
+      throw new Error(ERROR.NOT_READY);
     }
+    const ready = READY_STATUSES.includes(magnet.status);
+    return magnet.files.map(file => ({
+      name: file.name,
+      path: file.path || file.name,
+      size: file.size,
+      id: `${magnet.id}:${file.index}`,
+      url: file.link || '',
+      ready
+    }));
   }
 
-  async getUserHash() {
-    return createHash('md5').update(this.#apiKey).digest('hex');
-  }
+  async #request(method, path, {query, json} = {}){
 
-  /**
-   * Check the current status of torrents
-   * @param {Array} torrents - List of torrents to check
-   * @returns {Promise<Object>} - An object with the statuses for each hash
-   */
-  async checkTorrentsStatus(torrents) {
-    if (!torrents || torrents.length === 0) {
-      return {};
-    }
-    
-    const hashList = torrents.map(torrent => torrent.infos.infoHash).filter(hash => hash);
-    
-    if (hashList.length === 0) {
-      return {};
-    }
-    
-    const hashGroups = [];
-    for (let i = 0; i < hashList.length; i += 50) {
-      hashGroups.push(hashList.slice(i, i + 50));
-    }
-
-    const statusMap = {};
-    
-    for (const group of hashGroups) {
-      try {
-        const magnets = group.map(hash => `magnet:?xt=urn:btih:${hash}`);
-        const query = magnets.join(',');
-        const res = await this.#request('GET', `/magnets/check?magnet=${encodeURIComponent(query)}&client_ip=${this.#ip}&sid=${torrents[0]?.metaInfos?.stremioId || ''}`);
-        
-        if (res && res.data && res.data.items) {
-          for (const item of res.data.items) {
-            statusMap[item.hash] = item.status;
-          }
-        }
-      } catch (err) {
-        console.error(`Error checking torrent status: ${err.message}`);
-      }
-    }
-
-    return statusMap;
-  }
-
-  async addTorrent(magnetUrl) {
-    const res = await this.#request('POST', '/torrents/add', {
-      body: JSON.stringify({
-        magnet: magnetUrl,
-        client_ip: this.#ip
-      })
-    });
-
-    if (!res || !res.data || !res.data.id) {
-      throw new Error('Failed to add torrent');
-    }
-
-    // Update the status in the cache - we know the status will be "queued" or "processing"
-    const infoHash = magnetUrl.match(/btih:([a-zA-Z0-9]+)/i)?.[1]?.toLowerCase();
-    if (infoHash) {
-      StatusCache.set(infoHash, 'queued');
-    }
-
-    return res.data;
-  }
-
-  /**
-   * Initialize the statuses in the cache from a list of torrents
-   * @param {Array} torrents - List of torrents
-   */
-  async initTorrentStatuses(torrents) {
-    if (!torrents || torrents.length === 0) {
-      return;
-    }
-    
-    const hashList = torrents.map(torrent => torrent.infos.infoHash).filter(hash => hash);
-    
-    if (hashList.length === 0) {
-      return;
-    }
-    
-    const hashGroups = [];
-    for (let i = 0; i < hashList.length; i += 50) {
-      hashGroups.push(hashList.slice(i, i + 50));
-    }
-    
-    for (const group of hashGroups) {
-      try {
-        const magnets = group.map(hash => `magnet:?xt=urn:btih:${hash}`);
-        const query = magnets.join(',');
-        const res = await this.#request('GET', `/magnets/check?magnet=${encodeURIComponent(query)}&client_ip=${this.#ip}&sid=${torrents[0]?.metaInfos?.stremioId || ''}`);
-        
-        if (res && res.data && res.data.items) {
-          for (const item of res.data.items) {
-            const hash = item.hash;
-            // Store the status in the cache
-            StatusCache.set(hash, item.status);
-            
-            // Update the corresponding torrent
-            const torrent = torrents.find(t => t.infos.infoHash === hash);
-            if (torrent) {
-              torrent.status = item.status;
-            }
-          }
-        }
-      } catch (err) {
-        console.error(`Error initializing torrent statuses: ${err.message}`);
-      }
-    }
-  }
-
-  async #request(method, path, opts = {}) {
-    opts = Object.assign(opts, {
-      method,
-      headers: { 
-        'accept': 'application/json',
-        'content-type': 'application/json',
-        'X-StremThru-Store-Name': this.#storeType,
-        'X-StremThru-Store-Authorization': `Bearer ${this.#apiKey}`,
-        ...opts.headers 
-      }
-    });
-
-    // Options for retries in case of error
-    const maxRetries = 0; // Aucune tentative de reconnexion
-    const retryDelay = 1000; 
-    let retryCount = 0;
-    let lastError = null;
-
-    while (retryCount <= maxRetries) {
-      try {
-        const fullUrl = `${this.#baseUrl}/v0/store${path}`;
-        
-        console.log(`StremThru API request: ${method} ${fullUrl}`);
-        const response = await fetch(fullUrl, opts);
-        const data = await response.json();
-
-        // Check if the response contains an error
-        if (data.error) {
-          const error = new Error(`StremThru API error: ${JSON.stringify(data.error)}`);
-          error.data = { error: data.error };
-          throw error;
-        }
-
-        return data;
-      } catch (err) {
-        // Toutes les erreurs sont directement propagées
-        if (err.data && err.data.error) {
-          throw err;
-        }
-        
-        // Formater les erreurs non formatées
-        console.error(`StremThru request error: ${err.message}`);
-        const formattedError = new Error(`StremThru request error: ${err.message}`);
-        formattedError.originalError = err;
-        throw formattedError;
-      }
-    }
-
-    // Si on arrive ici, toutes les tentatives ont échoué
-    if (lastError) {
-      console.error(`StremThru request failed after ${maxRetries} retries: ${lastError.message}`);
-      throw lastError;
-    }
-  }
-
-  // Convert a StremThru status to the corresponding icon
-  static getStatusIcon(status) {
-    const statusIcons = {
-      'cached': '⚡', // yellow lightning bolt for cached files
-      'queued': '⏳', // hourglass for queued files
-      'downloading': '⏬', // download in progress
-      'processing': '⚙️', // processing in progress
-      'downloaded': '✅', // download complete
-      'uploading': '⏫', // upload in progress
-      'failed': '❌', // failed
-      'invalid': '⛔', // invalid
-      'unknown': '❓', // unknown status
+    const headers = {
+      'accept': 'application/json',
+      'X-StremThru-Store-Name': this.#store,
+      'X-StremThru-Store-Authorization': `Bearer ${this.#apiKey}`
     };
-    
-    return statusIcons[status] || '❓'; // question mark by default
+
+    let body;
+    if(json){
+      headers['content-type'] = 'application/json';
+      body = JSON.stringify(json);
+    }
+
+    const search = query ? new URLSearchParams(Object.entries(query).filter(([, value]) => value)).toString() : '';
+    const url = `${this.#baseUrl}/v0/store${path}${search ? `?${search}` : ''}`;
+    const res = await fetch(url, {method, headers, body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)});
+
+    let data;
+    try {
+      data = await res.json();
+    }catch(err){
+      throw new Error(`StremThru: invalid response from ${path}, status ${res.status}`);
+    }
+
+    if(data.error){
+      throw new Error(errorMessage(data.error));
+    }
+
+    return data;
+
   }
 
-  /**
-   * Set the status of a torrent in the cache
-   * @param {string} hash - Hash of the torrent
-   * @param {string} status - Status to set
-   */
-  static setStatus(hash, status) {
-    if (hash) {
-      StatusCache.set(hash, status);
-    }
-  }
+}
 
-  /**
-   * Get the status of a torrent from the cache
-   * @param {string} hash - Hash of the torrent
-   * @returns {string|null} - The status or null if not found
-   */
-  static getStatus(hash) {
-    return hash ? StatusCache.get(hash) : null;
-  }
-
-  /**
-   * Analyze an error from StremThru API and determine which error video to show
-   * @param {Error} error - The error object
-   * @returns {string} - The error type to use for selecting the appropriate video
-   */
-  static analyzeError(error) {
-    if (!error) return 'error';
-    
-    // Check if it's a StremThru API error
-    if (error.data && error.data.error) {
-      const apiError = error.data.error;
-      
-      // Check for authentication errors
-      if (apiError.code === 'FORBIDDEN') {
-        // Check for two-factor authentication
-        if (apiError.message && (
-            apiError.message.includes('new location') || 
-            apiError.message.includes('new device') || 
-            apiError.message.includes('email has been sent')
-          )) {
-          return 'two_factor_auth';
-        }
-        
-        // Check for expired API key
-        if (apiError.message && (
-            apiError.message.includes('expired') || 
-            apiError.message.includes('invalid token')
-          )) {
-          return 'expired_api_key';
-        }
-        
-        // Default for other forbidden errors
-        return 'access_denied';
-      }
-      
-      // Check for premium account required
-      if (apiError.code === 'PAYMENT_REQUIRED' || 
-          (apiError.message && apiError.message.includes('premium'))) {
-        return 'not_premium';
-      }
-      
-      // Check for invalid API key
-      if (apiError.code === 'UNAUTHORIZED' || 
-          apiError.code === 'INVALID_CREDENTIALS' ||
-          (apiError.message && apiError.message.includes('invalid key'))) {
-        return 'access_denied';
-      }
-    }
-    
-    // Check the error message for specific patterns
-    const errorMsg = error.message || '';
-    
-    if (errorMsg.includes('premium') || errorMsg.includes('subscription')) {
-      return 'not_premium';
-    }
-    
-    if (errorMsg.includes('expired') || errorMsg.includes('invalid token')) {
-      return 'expired_api_key';
-    }
-    
-    if (errorMsg.includes('email has been sent') || 
-        errorMsg.includes('verification') || 
-        errorMsg.includes('two factor') || 
-        errorMsg.includes('2FA')) {
-      return 'two_factor_auth';
-    }
-    
-    if (errorMsg.includes('invalid key') || 
-        errorMsg.includes('unauthorized') || 
-        errorMsg.includes('access denied')) {
-      return 'access_denied';
-    }
-    
-    // Default to not_ready for other errors
-    return 'not_ready';
+function errorMessage(error){
+  const code = `${error.code || ''}`.toUpperCase();
+  const message = `${error.message || ''}`;
+  switch(code){
+    case 'UNAUTHORIZED':
+      return ERROR.EXPIRED_API_KEY;
+    case 'FORBIDDEN':
+      return /new (location|device)|email has been sent/i.test(message) ? ERROR.TWO_FACTOR_AUTH : ERROR.ACCESS_DENIED;
+    case 'PAYMENT_REQUIRED':
+      return ERROR.NOT_PREMIUM;
+    case 'STORE_LIMIT_EXCEEDED':
+    case 'TOO_MANY_REQUESTS':
+      return ERROR.NOT_READY;
+    default:
+      return `StremThru error ${code}: ${message}`.trim();
   }
 }

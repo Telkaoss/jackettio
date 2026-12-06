@@ -9,10 +9,14 @@ export default class Tmdb {
   async getMovieById(id, language){
     
     const searchId = await this.#request('GET', `/3/find/${id}`, {query: {external_source: 'imdb_id', language: language || 'en-US'}}, {key: `searchId:${id}:${language || '-'}`, ttl: 3600*3});
-    const meta = searchId.movie_results[0];
+    const meta = searchId.movie_results?.[0];
+    if(!meta){
+      throw new Error(`TMDB: movie ${id} not found`);
+    }
 
     return {
-      name: language ? meta.title || meta.original_title : meta.title || meta.original_title,
+      name: meta.title || meta.original_title,
+      names: [meta.title, meta.original_title].filter(Boolean),
       year: parseInt(`${meta.release_date}`.split('-').shift()),
       imdb_id: id,
       type: 'movie',
@@ -25,10 +29,21 @@ export default class Tmdb {
   async getEpisodeById(id, season, episode, language){
 
     const searchId = await this.#request('GET', `/3/find/${id}`, {query: {external_source: 'imdb_id'}}, {key: `searchId:${id}`, ttl: 3600*3});
-    const meta = await this.#request('GET', `/3/tv/${searchId.tv_results[0].id}`, {query: {language: language || 'en-US'}}, {key: `${id}:${language}`, ttl: 3600*3});
+    const tmdbId = searchId.tv_results?.[0]?.id;
+    if(!tmdbId){
+      throw new Error(`TMDB: series ${id} not found`);
+    }
+    const meta = await this.#request('GET', `/3/tv/${tmdbId}`, {query: {language: language || 'en-US'}}, {key: `${id}:${language}`, ttl: 3600*3});
 
     const episodes = [];
-    meta.seasons.forEach(s => {
+    // Named seasons ("Diamond is Unbreakable") help to match anime releases named after a part
+    const seasonNames = {};
+    (meta.seasons || []).forEach(s => {
+      if(s.season_number > 0 && s.name && !/^(season|saison|temporada|staffel|stagione|series|specials?)\b/i.test(s.name.trim())){
+        seasonNames[s.season_number] = s.name;
+      }
+    });
+    (meta.seasons || []).forEach(s => {
       for(let e = 1; e <= s.episode_count; e++){
         episodes.push({
           season: s.season_number,
@@ -39,7 +54,8 @@ export default class Tmdb {
     });
 
     return {
-      name: language ? meta.name || meta.original_name : meta.name || meta.original_name,
+      name: meta.name || meta.original_name,
+      names: [meta.name, meta.original_name].filter(Boolean),
       year: parseInt(`${meta.first_air_date}`.split('-').shift()),
       imdb_id: id,
       type: 'series',
@@ -47,7 +63,8 @@ export default class Tmdb {
       id,
       season,
       episode,
-      episodes
+      episodes,
+      seasonNames
     };
 
   }

@@ -13,10 +13,23 @@ import * as debrid from './lib/debrid.js';
 import {getIndexers} from './lib/jackett.js';
 import * as jackettio from "./lib/jackettio.js";
 import {cleanTorrentFolder, createTorrentFolder} from './lib/torrentInfos.js';
+import {decodeUserConfig} from './lib/util.js';
 
 const converter = new showdown.Converter();
 const welcomeMessageHtml = config.welcomeMessage ? `${converter.makeHtml(config.welcomeMessage)}<div class="my-4 border-top border-secondary-subtle"></div>` : '';
-const addon = JSON.parse(readFileSync(`./package.json`));
+const addon = JSON.parse(readFileSync(path.join(import.meta.dirname, '../package.json')));
+const configureTemplate = readFileSync(path.join(import.meta.dirname, 'template/configure.html')).toString();
+
+// Error video shown in the player for each debrid error
+const ERROR_VIDEOS = {
+  [debrid.ERROR.NOT_READY]: 'not_ready',
+  [debrid.ERROR.EXPIRED_API_KEY]: 'expired_api_key',
+  [debrid.ERROR.NOT_PREMIUM]: 'not_premium',
+  [debrid.ERROR.ACCESS_DENIED]: 'access_denied',
+  [debrid.ERROR.TWO_FACTOR_AUTH]: 'two_factor_auth'
+};
+
+const publicUrl = (req) => `${req.hostname == 'localhost' ? 'http' : 'https'}://${req.hostname}`;
 const app = express();
 
 const respond = (res, data) => {
@@ -33,7 +46,7 @@ const limiter = rateLimit({
   standardHeaders: 'draft-7',
   keyGenerator: (req) => req.clientIp || req.ip,
   handler: (req, res, next, options) => {
-    if(req.route.path == '/:userConfig/stream/:type/:id.json'){
+    if(req.route?.path == '/:userConfig/stream/:type/:id.json'){
       const resetInMs = new Date(req.rateLimit.resetTime) - new Date();
       return res.json({streams: [{
         name: `${config.addonName}`,
@@ -50,7 +63,7 @@ app.set('trust proxy', config.trustProxy);
 
 app.use((req, res, next) => {
   req.clientIp = req.ip;
-  if(req.get('CF-Connecting-IP')){
+  if(config.trustCfIpHeader && req.get('CF-Connecting-IP')){
     req.clientIp = req.get('CF-Connecting-IP');
   }
   next();
@@ -72,7 +85,7 @@ app.get('/icon', async (req, res) => {
 });
 
 app.use((req, res, next) => {
-  console.log(`${req.method} ${req.path.replace(/\/eyJ[\w\=]+/g, '/*******************')}`);
+  console.log(`${req.method} ${req.path.replace(/\/eyJ[\w=+\-]+/g, '/*******************')}`);
   next();
 });
 
@@ -106,9 +119,10 @@ app.get('/:userConfig?/configure', async(req, res) => {
       pattern: config.replacePasskeyPattern
     }
   }
-  let template = readFileSync(`./src/template/configure.html`).toString()
-    .replace('/** import-config */', `const config = ${JSON.stringify(templateConfig, null, 2)}`)
-    .replace('<!-- welcome-message -->', welcomeMessageHtml);
+  // Escape "<" so that values can't close the script tag
+  const template = configureTemplate
+    .replace('/** import-config */', () => `const config = ${JSON.stringify(templateConfig, null, 2).replace(/</g, '\\u003c')}`)
+    .replace('<!-- welcome-message -->', () => welcomeMessageHtml);
   return res.send(template);
 });
 
@@ -119,7 +133,7 @@ app.get("/:userConfig?/manifest.json", async(req, res) => {
     version: addon.version,
     name: config.addonName,
     description: config.addonDescription,
-    icon: `${req.hostname == 'localhost' ? 'http' : 'https'}://${req.hostname}/icon`,
+    icon: `${publicUrl(req)}/icon`,
     resources: ["stream"],
     types: ["movie", "series"],
     idPrefixes: ["tt"],
@@ -127,9 +141,12 @@ app.get("/:userConfig?/manifest.json", async(req, res) => {
     behaviorHints: {configurable: true}
   };
   if(req.params.userConfig){
-    const userConfig = JSON.parse(atob(req.params.userConfig));
-    const debridInstance = debrid.instance(userConfig);
-    manifest.name += ` ${debridInstance.shortName}`;
+    try {
+      const debridInstance = debrid.instance(decodeUserConfig(req.params.userConfig));
+      manifest.name += ` ${debridInstance.shortName}`;
+    }catch(err){
+      console.log(`manifest: ${err.message || err}`);
+    }
   }
   respond(res, manifest);
 });
@@ -139,17 +156,17 @@ app.get("/:userConfig/stream/:type/:id.json", limiter, async(req, res) => {
   try {
 
     const streams = await jackettio.getStreams(
-      Object.assign(JSON.parse(atob(req.params.userConfig)), {ip: req.clientIp}),
-      req.params.type, 
+      Object.assign(decodeUserConfig(req.params.userConfig), {ip: req.clientIp}),
+      req.params.type,
       req.params.id,
-      `${req.hostname == 'localhost' ? 'http' : 'https'}://${req.hostname}`
+      publicUrl(req)
     );
 
     return respond(res, {streams});
 
   }catch(err){
 
-    console.log(req.params.id, err);
+    console.log(req.params.id, err.message || err);
     return respond(res, {streams: []});
 
   }
@@ -174,67 +191,22 @@ app.use('/:userConfig/download/:type/:id/:torrentId/:name?', async(req, res, nex
 
   try {
 
-    const result = await jackettio.getDownload(
-      Object.assign(JSON.parse(atob(req.params.userConfig)), {ip: req.clientIp}),
-      req.params.type, 
-      req.params.id, 
+    const url = await jackettio.getDownload(
+      Object.assign(decodeUserConfig(req.params.userConfig), {ip: req.clientIp}),
+      req.params.type,
+      req.params.id,
       req.params.torrentId
     );
 
-    // Vérifier si le résultat indique que le fichier n'est pas prêt
-    if (result.notReady) {
-      console.log(`${req.params.id} : File not ready: ${result.reason || 'Unknown reason'}`);
-      res.status(302);
-      res.set('location', `/videos/not_ready.mp4`);
-      res.send('');
-      return;
-    }
-
-    // Si nous avons une URL directe, l'utiliser
-    const url = typeof result === 'string' ? result : result.url;
     const parsed = new URL(url);
-    const cut = (value) => value ?  `${value.substr(0, 5)}******${value.substr(-5)}` : '';
+    const cut = (value) => value ? `${value.slice(0, 5)}******${value.slice(-5)}` : '';
     console.log(`${req.params.id} : Redirect: ${parsed.protocol}//${parsed.host}${cut(parsed.pathname)}${cut(parsed.search)}`);
-    
-    res.status(302);
-    res.set('location', url);
-    res.send('');
+    res.redirect(302, url);
 
   }catch(err){
 
-    console.log(req.params.id, err);
-
-    switch(err.message){
-      case debrid.ERROR.NOT_READY:
-        res.status(302);
-        res.set('location', `/videos/not_ready.mp4`);
-        res.send('');
-        break;
-      case debrid.ERROR.EXPIRED_API_KEY:
-        res.status(302);
-        res.set('location', `/videos/expired_api_key.mp4`);
-        res.send('');
-        break;
-      case debrid.ERROR.NOT_PREMIUM:
-        res.status(302);
-        res.set('location', `/videos/not_premium.mp4`);
-        res.send('');
-        break;
-      case debrid.ERROR.ACCESS_DENIED:
-        res.status(302);
-        res.set('location', `/videos/access_denied.mp4`);
-        res.send('');
-        break;
-      case debrid.ERROR.TWO_FACTOR_AUTH:
-        res.status(302);
-        res.set('location', `/videos/two_factor_auth.mp4`);
-        res.send('');
-        break;
-      default:
-        res.status(302);
-        res.set('location', `/videos/error.mp4`);
-        res.send('');
-    }
+    console.log(req.params.id, err.message || err);
+    res.redirect(302, `/videos/${ERROR_VIDEOS[err.message] || 'error'}.mp4`);
 
   }
 

@@ -26,7 +26,7 @@ async function getMediaflowProxyPublicIp(userConfig) {
       return cachedIp;
     }
 
-    const response = await fetch(new URL(`/proxy/ip?api_password=${userConfig.mediaflowApiPassword}`, userConfig.mediaflowProxyUrl).toString(), {
+    const response = await fetch(new URL(`/proxy/ip?api_password=${encodeURIComponent(userConfig.mediaflowApiPassword)}`, userConfig.mediaflowProxyUrl).toString(), {
       method: 'GET',
       headers: {
       'Content-Type': 'application/json',

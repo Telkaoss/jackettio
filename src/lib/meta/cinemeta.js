@@ -9,9 +9,13 @@ export default class Cinemeta {
     
     const data = await this.#request('GET', `/meta/movie/${id}.json`, {}, {key: id, ttl: 3600*3});
     const meta = data.meta;
+    if(!meta){
+      throw new Error(`Cinemeta: movie ${id} not found`);
+    }
 
     return {
       name: meta.name,
+      names: [meta.name],
       year: parseInt(meta.releaseInfo),
       imdb_id: meta.imdb_id,
       type: 'movie',
@@ -25,9 +29,13 @@ export default class Cinemeta {
 
     const data = await this.#request('GET', `/meta/series/${id}.json`, {}, {key: id, ttl: 3600*3});
     const meta = data.meta;
+    if(!meta){
+      throw new Error(`Cinemeta: series ${id} not found`);
+    }
 
     return {
       name: meta.name,
+      names: [meta.name],
       year: parseInt(`${meta.releaseInfo}`.split('-').shift()),
       imdb_id: meta.imdb_id,
       type: 'series',
@@ -35,7 +43,8 @@ export default class Cinemeta {
       id,
       season,
       episode,
-      episodes: meta.videos.map(video => {
+      seasonNames: {},
+      episodes: (meta.videos || []).map(video => {
         return {
           season: video.season,
           episode: video.number,

@@ -1,18 +1,19 @@
 {
   "name": "jackettio",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Jackett and Debrid on Stremio",
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [
     "stremio",
     "stremio-addons",
     "addons"
   ],
-  "license": "MIT",
+  "license": "Apache-2.0",
   "dependencies": {
     "cache-manager": "^4.1.0",
     "cache-manager-ioredis": "^2.0.0",
@@ -27,5 +28,8 @@
     "showdown": "^2.1.0",
     "sqlite3": "^5.1.1",
     "xml2js": "^0.6.2"
+  },
+  "engines": {
+    "node": ">=20.11"
   }
 }

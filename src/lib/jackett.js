@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import {Parser} from "xml2js";
+import {Parser} from 'xml2js';
 import config from './config.js';
 import cache from './cache.js';
 import {numberPad, parseWords} from './util.js';
@@ -9,91 +9,88 @@ export const CATEGORY = {
   SERIES: 5000
 };
 
-export async function searchMovieTorrents({indexer, name, year}){
+const INDEXERS_CACHE_MS = 5 * 60e3;
+const REQUEST_TIMEOUT_MS = 120e3;
+const CACHE_TTL_FOUND = 3600 * 36;
+const CACHE_TTL_EMPTY = 60;
 
-  indexer = indexer || 'all';
-  const cacheKey = `jackettItems:2:movie:${indexer}:${name}:${year}`;
-  let items = await cache.get(cacheKey);
+let indexersCache = {date: 0, value: null};
 
-  if(!items){
-    const res = await jackettApi(
-      `/api/v2.0/indexers/${indexer}/results/torznab/api`,
-      // year is buggy with some indexers
-      {t: 'search', cat: CATEGORY.MOVIE, q: name /*, year: year*/}
-    );
-    items = res?.rss?.channel?.item || [];
-    cache.set(cacheKey, items, {ttl: items.length > 0 ? 3600*36 : 60});
-  }
-
-  return normalizeItems(items);
-
+export async function searchMovieTorrents({indexer, name}){
+  // The year parameter is buggy with some indexers, results are filtered by year afterwards
+  return search(indexer, `movie:${name}`, {t: 'search', cat: CATEGORY.MOVIE, q: name});
 }
 
-export async function searchSerieTorrents({indexer, name, year}){
-
-  indexer = indexer || 'all';
-  const cacheKey = `jackettItems:2:serie:${indexer}:${name}:${year}`;
-  let items = await cache.get(cacheKey);
-
-  if(!items){
-    const res = await jackettApi(
-      `/api/v2.0/indexers/${indexer}/results/torznab/api`,
-      {t: 'search', cat: CATEGORY.SERIES, q: `${name}`}
-    );
-    items = res?.rss?.channel?.item || [];
-    cache.set(cacheKey, items, {ttl: items.length > 0 ? 3600*36 : 60});
-  }
-
-  return normalizeItems(items);
-
+/**
+ * Searches a single episode. Uses the structured tv search (season, ep and imdbid parameters)
+ * when the indexer supports it, otherwise a text search "Name S01E05".
+ */
+export async function searchEpisodeTorrents({indexer, name, imdbId, season, episode}){
+  const params = tvSearchParams(indexer, name, imdbId, {season, ep: episode})
+    || {t: 'search', cat: CATEGORY.SERIES, q: `${name} S${numberPad(season)}E${numberPad(episode)}`};
+  return search(indexer, `episode:${JSON.stringify(params)}`, params);
 }
 
-export async function searchSeasonTorrents({indexer, name, year, season}){
-
-  indexer = indexer || 'all';
-  const cacheKey = `jackettItems:2:season:${indexer}:${name}:${year}:${season}`;
-  let items = await cache.get(cacheKey);
-
-  if(!items){
-    const res = await jackettApi(
-      `/api/v2.0/indexers/${indexer}/results/torznab/api`,
-      {t: 'search', cat: CATEGORY.SERIES, q: `${name} S${numberPad(season)}`}
-    );
-    items = res?.rss?.channel?.item || [];
-    cache.set(cacheKey, items, {ttl: items.length > 0 ? 3600*36 : 60});
-  }
-
-  return normalizeItems(items);
-
+/**
+ * Searches a whole season, to find season packs.
+ */
+export async function searchSeasonTorrents({indexer, name, imdbId, season}){
+  const params = tvSearchParams(indexer, name, imdbId, {season})
+    || {t: 'search', cat: CATEGORY.SERIES, q: `${name} S${numberPad(season)}`};
+  return search(indexer, `season:${JSON.stringify(params)}`, params);
 }
 
-export async function searchEpisodeTorrents({indexer, name, year, season, episode}){
-
-  indexer = indexer || 'all';
-  const cacheKey = `jackettItems:2:episode:${indexer}:${name}:${year}:${season}:${episode}`;
-  let items = await cache.get(cacheKey);
-
-  if(!items){
-    const res = await jackettApi(
-      `/api/v2.0/indexers/${indexer}/results/torznab/api`,
-      {t: 'search', cat: CATEGORY.SERIES, q: `${name} S${numberPad(season)}E${numberPad(episode)}`}
-    );
-    items = res?.rss?.channel?.item || [];
-    cache.set(cacheKey, items, {ttl: items.length > 0 ? 3600*36 : 60});
-  }
-
-  return normalizeItems(items);
-
+/**
+ * Searches the series name only, to find complete series packs (S01-S05, Complete ...).
+ */
+export async function searchSerieTorrents({indexer, name}){
+  return search(indexer, `serie:${name}`, {t: 'search', cat: CATEGORY.SERIES, q: name});
 }
 
 export async function getIndexers(){
+
+  if(indexersCache.value && Date.now() - indexersCache.date < INDEXERS_CACHE_MS){
+    return indexersCache.value;
+  }
 
   const res = await jackettApi(
     '/api/v2.0/indexers/all/results/torznab/api',
     {t: 'indexers', configured: 'true'}
   );
 
-  return normalizeIndexers(res?.indexers?.indexer || []);
+  const indexers = normalizeIndexers(res?.indexers?.indexer || []);
+  indexersCache = {date: Date.now(), value: indexers};
+  return indexers;
+
+}
+
+function tvSearchParams(indexer, name, imdbId, extra){
+  const supported = indexer?.searching?.series?.available ? indexer.searching.series.supportedParams : [];
+  if(!Object.keys(extra).every(key => supported.includes(key)))return null;
+  const params = {t: 'tvsearch', cat: CATEGORY.SERIES, ...extra};
+  if(imdbId && supported.includes('imdbid')){
+    params.imdbid = imdbId;
+  }else if(supported.includes('q')){
+    params.q = name;
+  }else{
+    return null;
+  }
+  return params;
+}
+
+async function search(indexer, key, params){
+
+  const indexerId = indexer?.id || indexer || 'all';
+  const cacheKey = `jackettItems:3:${indexerId}:${key}`;
+  let items = await cache.get(cacheKey);
+
+  if(!items){
+    const res = await jackettApi(`/api/v2.0/indexers/${indexerId}/results/torznab/api`, params);
+    items = forceArray(res?.rss?.channel?.item || []);
+    await cache.set(cacheKey, items, {ttl: items.length > 0 ? CACHE_TTL_FOUND : CACHE_TTL_EMPTY});
+  }
+
+  return normalizeItems(items, indexerId);
 
 }
 
@@ -103,52 +100,57 @@ async function jackettApi(path, query){
   params.set('apikey', config.jackettApiKey);
 
   const url = `${config.jackettUrl}${path}?${params.toString()}`;
+  const safeUrl = url.replace(/apikey=[a-z0-9\-]+/i, 'apikey=****');
+
+  const res = await fetch(url, {signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)});
+  const text = await res.text();
 
   let data;
-  const res = await fetch(url);
-  if(res.headers.get('content-type').includes('application/json')){
-    data = await res.json();
+  if((res.headers.get('content-type') || '').includes('application/json')){
+    data = JSON.parse(text);
   }else{
-    const text = await res.text();
     const parser = new Parser({explicitArray: false, ignoreAttrs: false});
-    data = await parser.parseStringPromise(text);
+    data = await parser.parseStringPromise(text).catch(() => null);
+  }
+
+  if(!data){
+    throw new Error(`jackettApi: ${safeUrl} : invalid response (status ${res.status})`);
   }
 
   if(data.error){
-    throw new Error(`jackettApi: ${url.replace(/apikey=[a-z0-9\-]+/, 'apikey=****')} : ${data.error?.$?.description || data.error}`);
+    throw new Error(`jackettApi: ${safeUrl} : ${data.error?.$?.description || data.error}`);
   }
 
   return data;
 
 }
 
-function normalizeItems(items){
-  return forceArray(items).map(item => {
+function normalizeItems(items, indexerId){
+  return forceArray(items).filter(item => item && item.title).map(item => {
     item = mergeDollarKeys(item);
-    const attr = item['torznab:attr'].reduce((obj, item) => {
+    const attr = forceArray(item['torznab:attr'] || []).reduce((obj, item) => {
       obj[item.name] = item.value;
       return obj;
     }, {});
     const quality = item.title.match(/(2160|1080|720|480|360)p/);
-    const title = parseWords(item.title).join(' ');
-    // Correction de la regex pour capturer 19xx ou 20xx
+    const titleWords = ` ${parseWords(item.title).join(' ')} `;
     const year = item.title.replace(quality ? quality[1] : '', '').match(/\b(19\d{2}|20\d{2})\b/);
+    const guid = item.guid || item.link || item.title;
     return {
       name: item.title,
-      guid: item.guid,
-      indexerId: item.jackettindexer.id,
-      id: crypto.createHash('sha1').update(item.guid).digest('hex'),
-      size: parseInt(item.size),
-      link: item.link,
+      guid,
+      indexerId: item.jackettindexer?.id || indexerId,
+      id: crypto.createHash('sha1').update(guid).digest('hex'),
+      size: parseInt(item.size) || 0,
+      link: item.link || attr.magneturl || '',
       seeders: parseInt(attr.seeders || 0),
       peers: parseInt(attr.peers || 0),
-      infoHash: attr.infohash || '',
-      magneturl: attr.magneturl || '', 
+      infoHash: (attr.infohash || '').toLowerCase(),
+      magnetUrl: attr.magneturl || '',
       type: item.type,
       quality: quality ? parseInt(quality[1]) : 0,
-      // Correction pour utiliser le premier élément du match (l'année complète)
       year: year ? parseInt(year[0]) : 0,
-      languages: config.languages.filter(lang => title.match(lang.pattern))
+      languages: config.languages.filter(lang => titleWords.match(lang.pattern))
     };
   });
 }
@@ -156,23 +158,21 @@ function normalizeItems(items){
 function normalizeIndexers(items){
   return forceArray(items).map(item => {
     item = mergeDollarKeys(item);
-    const searching = item.caps.searching;
+    const searching = item.caps?.searching || {};
+    const searchType = (key) => ({
+      available: searching[key]?.available == 'yes',
+      supportedParams: `${searching[key]?.supportedParams || ''}`.split(',').map(p => p.trim()).filter(Boolean)
+    });
     return {
       id: item.id,
       configured: item.configured == 'true',
       title: item.title,
       language: item.language,
       type: item.type,
-      categories: forceArray(item.caps.categories.category).map(category => parseInt(category.id)),
+      categories: forceArray(item.caps?.categories?.category || []).map(category => parseInt(category.id)),
       searching: {
-        movie: {
-          available: searching['movie-search'].available == 'yes', 
-          supportedParams: searching['movie-search'].supportedParams.split(',')
-        },
-        series: {
-          available: searching['tv-search'].available == 'yes', 
-          supportedParams: searching['tv-search'].supportedParams.split(',')
-        }
+        movie: searchType('movie-search'),
+        series: searchType('tv-search')
       }
     };
   });
@@ -184,7 +184,7 @@ function mergeDollarKeys(item){
     delete item.$;
   }
   for(let key in item){
-    if(typeof(item[key]) === 'object'){
+    if(item[key] && typeof(item[key]) === 'object'){
       item[key] = mergeDollarKeys(item[key]);
     }
   }

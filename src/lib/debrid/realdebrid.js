@@ -1,6 +1,6 @@
 import {createHash} from 'crypto';
 import {ERROR} from './const.js';
-import {wait, isVideo} from '../util.js';
+import {isVideo} from '../util.js';
 
 export default class RealDebrid {
 
@@ -27,21 +27,9 @@ export default class RealDebrid {
     this.#ip = userConfig.ip || '';
   }
 
-  async getTorrentsCached(torrents, isValidCachedFiles){
+  // Real-Debrid removed its instant availability API, use StremThru to check the cache
+  async getTorrentsCached(torrents){
     return [];
-    // const hashList = torrents.map(torrent => torrent.infos.infoHash).filter(Boolean);
-    // const res = await this.#request('GET', `/torrents/instantAvailability/${hashList.join('/')}`);
-    // return torrents.filter(torrent => {
-    //   const cachedFiles = [];
-    //   const caches = (res[torrent.infos.infoHash]?.rd || []).filter(this.#isVideoCache);
-    //   for(const cache of caches){
-    //     for(const file of Object.values(cache)){
-    //       const f = {name: file.filename, size: file.filesize};
-    //       if(!cachedFiles.includes(f))cachedFiles.push(f);
-    //     }
-    //   }
-    //   return cachedFiles.length > 0 && isValidCachedFiles(cachedFiles);
-    // });
   }
 
   async getProgressTorrents(torrents){
@@ -85,13 +73,6 @@ export default class RealDebrid {
 
     if(torrent.status == 'waiting_files_selection'){
 
-      // const caches = await this.#request('GET', `/torrents/instantAvailability/${torrent.hash}`);
-      // const bestCache = (caches[torrent.hash]?.rd || [])
-      //   .filter(cache => cache[fileId] && this.#isVideoCache(cache))
-      //   .sort((a, b) => Object.values(b).length - Object.values(a).length)
-      //   .shift();
-
-      // const fileIds = bestCache ? Object.keys(bestCache) : torrent.files.filter(file => isVideo(file.path)).map(file => file.id);
       const fileIds = torrent.files.filter(file => isVideo(file.path)).map(file => file.id);
       body = new FormData();
       body.append('files', fileIds.join(','));
@@ -123,18 +104,14 @@ export default class RealDebrid {
     return createHash('md5').update(this.#apiKey).digest('hex');
   }
 
-  // Return false when a non video file is available in the cache to avoid rar files
-  #isVideoCache(cache){
-    return !Object.values(cache).find(file => !isVideo(file.filename));
-  }
-
   async #getFilesFromTorrent(id){
 
     let torrent = await this.#request('GET', `/torrents/info/${id}`);
 
-    return torrent.files.map((file, index) => {
+    return torrent.files.map(file => {
       return {
         name: file.path.split('/').pop(),
+        path: file.path,
         size: file.bytes,
         id: `${torrent.id}:${file.id}`,
         url: '',

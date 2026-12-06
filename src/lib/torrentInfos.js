@@ -14,14 +14,14 @@ export async function createTorrentFolder(){
 }
 
 export async function cleanTorrentFolder(){
-  const files = await readdir(TORRENT_FOLDER);
+  const files = await readdir(TORRENT_FOLDER).catch(() => []);
   const expireTime = new Date().getTime() - 86400*CACHE_FILE_DAYS*1000;
   for (const file of files) {
     if(!file.endsWith('.torrent'))continue;
     const filePath = path.join(TORRENT_FOLDER, file);
-    const stats = await stat(filePath);
-    if(stats.ctimeMs < expireTime){
-      await unlink(filePath);
+    const stats = await stat(filePath).catch(() => null);
+    if(stats && stats.ctimeMs < expireTime){
+      await unlink(filePath).catch(() => {});
     }
   }
 }
@@ -34,53 +34,48 @@ export async function get({link, id, magnetUrl, infoHash, name, size, type}){
 
   let parseInfos = null;
   let torrentLocation = '';
+  link = link || magnetUrl || '';
 
-  if(magnetUrl && infoHash && name && size > 0 && type){
+  // The .torrent file is preferred: it lists the files, used to check series episodes
+  if(link.startsWith('http')){
 
-    parseInfos = {
-      infoHash, 
-      name, 
-      length: size, 
-      private: (type == 'private')
-    };
+    try {
 
-  }else{
+      torrentLocation = `${TORRENT_FOLDER}/${id}.torrent`;
+      const buffer = await downloadTorrentFile({link, id, torrentLocation});
+      parseInfos = await parseTorrent(new Uint8Array(buffer));
 
-    if(link.startsWith('http')){
-
-      try {
-
-        torrentLocation = `${TORRENT_FOLDER}/${id}.torrent`;
-        const buffer = await downloadTorrentFile({link, id, torrentLocation});
-        parseInfos = await parseTorrent(new Uint8Array(buffer));
-
-        if(!parseInfos.private){
-          magnetUrl = toMagnetURI(parseInfos);
-        }
-
-      }catch(err){
-
-        torrentLocation = '';
-        if(err.redirection && err.redirection.startsWith('magnet')){
-          link = err.redirection;
-        }else{
-          throw err;
-        }
-
+      if(!parseInfos.private){
+        magnetUrl = toMagnetURI(parseInfos);
       }
 
-    }
+    }catch(err){
 
-    if(link.startsWith('magnet')){
-
-      parseInfos = await parseTorrent(link);
-      magnetUrl = link;
+      torrentLocation = '';
+      if(err.redirection && err.redirection.startsWith('magnet')){
+        link = err.redirection;
+      }else if(!magnetUrl){
+        throw err;
+      }
 
     }
 
   }
 
   if(!parseInfos){
+
+    const magnet = link.startsWith('magnet') ? link : magnetUrl;
+    if(magnet && magnet.startsWith('magnet')){
+      parseInfos = await parseTorrent(magnet);
+      parseInfos.name = parseInfos.name || name;
+      parseInfos.length = parseInfos.length || size;
+      parseInfos.private = parseInfos.private || type == 'private';
+      magnetUrl = magnet;
+    }
+
+  }
+
+  if(!parseInfos || !parseInfos.infoHash){
     throw new Error(`Invalid link ${link}`);
   }
 
@@ -89,13 +84,14 @@ export async function get({link, id, magnetUrl, infoHash, name, size, type}){
     link,
     magnetUrl: magnetUrl || '',
     torrentLocation,
-    infoHash: (parseInfos.infoHash || '').toLowerCase(),
-    name: parseInfos.name || '',
+    infoHash: (parseInfos.infoHash || infoHash || '').toLowerCase(),
+    name: parseInfos.name || name || '',
     private: parseInfos.private || false,
-    size: parseInfos.length || -1,
+    size: parseInfos.length || size || -1,
     files: (parseInfos.files || []).map(file => {
       return {
         name: file.name,
+        path: file.path,
         size: file.length
       }
     })
@@ -105,7 +101,7 @@ export async function get({link, id, magnetUrl, infoHash, name, size, type}){
 
   return torrentInfos;
 
-};
+}
 
 export async function getById(id){
 
@@ -143,7 +139,7 @@ export async function getTorrentFile(infos){
 
 async function downloadTorrentFile({link, id, torrentLocation}){
 
-  const res = await fetch(link, {redirect: 'manual'});
+  const res = await fetch(link, {redirect: 'manual', signal: AbortSignal.timeout(30e3)});
 
   if(res.headers.has('location')){
     throw Object.assign(new Error(`Redirection detected ...`), {redirection: res.headers.get('location')});
@@ -158,7 +154,9 @@ async function downloadTorrentFile({link, id, torrentLocation}){
   }
 
   const buffer = await res.arrayBuffer();
-  writeFile(torrentLocation, new Uint8Array(buffer));
+  if(torrentLocation){
+    await writeFile(torrentLocation, new Uint8Array(buffer)).catch(err => console.log(`Failed to save torrent file: ${err.message}`));
+  }
   return buffer;
 
 }

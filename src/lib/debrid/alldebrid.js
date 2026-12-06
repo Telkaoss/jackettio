@@ -1,6 +1,5 @@
 import {createHash} from 'crypto';
 import {ERROR} from './const.js';
-import {wait} from '../util.js';
 
 export default class AllDebrid {
 
@@ -114,8 +113,7 @@ export default class AllDebrid {
     const data = await res.json();
 
     if(data.status != 'success'){
-      console.log(data);
-      switch(data.error.code || ''){
+      switch(data.error?.code || ''){
         case 'AUTH_BAD_APIKEY':
         case 'AUTH_MISSING_APIKEY':
           throw new Error(ERROR.EXPIRED_API_KEY);

@@ -94,7 +94,7 @@
             <small class="text-muted">This could increase the chance of cached torrents. 2 is a good number</small>
           </div>
           <div class="mb-3" v-if="!immulatableUserConfigKeys.includes('priotizeLanguages')">
-            <label>Priotize audio languages</label>
+            <label>Prioritize audio languages</label>
             <select v-model="form.priotizeLanguages" class="form-select" multiple>
               <option v-for="language in languages" :value="language.value">{{language.label}}</option>
             </select>
@@ -115,7 +115,7 @@
               <input class="form-check-input me-1" type="checkbox" v-model="form.forceCacheNextEpisode" id="forceCacheNextEpisode">
               <label for="forceCacheNextEpisode" class="d-flex flex-column">
                 <span>Prepare the next episode on Debrid. (Recommended)</span>
-                <small class="text-muted">Automatically add the next espisode on debrid when not avaiable to instantally stream it later.</small>
+                <small class="text-muted">Automatically add the next episode on debrid when not available to stream it instantly later.</small>
               </label>
             </div>
           </div>
@@ -126,8 +126,8 @@
               <div class="form-check form-switch">
                 <input class="form-check-input me-1" type="checkbox" v-model="form.useStremThru" id="useStremThru">
                 <label for="useStremThru" class="d-flex flex-column">
-                  <span>Use StremThru as a unified service (Recommended)</span>
-                  <small class="text-muted">Allows checking if files are cached and using any debrid service via StremThru.</small>
+                  <span>Use a StremThru instance (optional)</span>
+                  <small class="text-muted">Sends debrid requests through StremThru: cache check for Real-Debrid and access to EasyDebrid, Offcloud and PikPak. Your debrid API key is sent to this instance, use your own.</small>
                 </label>
               </div>
             </div>
@@ -144,10 +144,13 @@
               <option v-for="option in debrids" :value="option">{{ option.name }}</option>
             </select>
           </div>
+          <div class="mb-3 alert alert-warning" v-if="debrid.requiresStremThru && !(form.useStremThru && form.stremthruUrl)">
+            {{debrid.name}} needs a StremThru instance: enable StremThru above.
+          </div>
           <div v-for="field in debrid.configFields" class="mb-3">
-            <label>{{field.label}}:</label> 
+            <label>{{field.label}}:</label>
             <small v-if="field.href" class="ms-2"><a :href="field.href.value" target="_blank" rel="noreferrer">{{field.href.label}}</a></small>
-            <input type="{{field.type}}" v-model="field.value" class="form-control">
+            <input :type="field.type" v-model="field.value" class="form-control">
           </div>
         </div>
 
@@ -225,9 +228,27 @@
             showMediaFlowPassword.value = !showMediaFlowPassword.value;
           }
 
+          // base64url of the UTF-8 JSON, older configs are standard base64
+          function encodeUserConfig(value){
+            const bytes = new TextEncoder().encode(JSON.stringify(value));
+            let binary = '';
+            bytes.forEach(byte => binary += String.fromCharCode(byte));
+            return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+          }
+
+          function decodeUserConfig(value){
+            const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+            const binary = atob(base64 + '='.repeat((4 - base64.length % 4) % 4));
+            try {
+              return JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(Uint8Array.from(binary, c => c.charCodeAt(0))));
+            }catch(err){
+              return JSON.parse(binary);
+            }
+          }
+
           if(config.userConfig){
             try {
-              const savedUserConfig = JSON.parse(atob(config.userConfig));
+              const savedUserConfig = decodeUserConfig(config.userConfig);
               Object.assign(defaultUserConfig, savedUserConfig);
               debrid.value = debrids.find(debrid => debrid.id == savedUserConfig.debridId) || {};
               debrid.value.configFields.forEach(field => field.value = savedUserConfig[field.name] || null);
@@ -274,6 +295,14 @@
                 throw new Error(`Debrid is required`);
               }
 
+              if(userConfig.useStremThru && !userConfig.stremthruUrl){
+                throw new Error('StremThru URL is required when StremThru is enabled');
+              }
+
+              if(debrid.value.requiresStremThru && !userConfig.useStremThru){
+                throw new Error(`${debrid.value.name} requires StremThru`);
+              }
+
               if(!userConfig.qualities.length){
                 throw new Error(`Quality is required`);
               }
@@ -298,7 +327,7 @@
                 }
               }
 
-              manifestUrl.value = `stremio://${document.location.host}/${btoa(JSON.stringify(userConfig))}/manifest.json`;
+              manifestUrl.value = `stremio://${document.location.host}/${encodeUserConfig(userConfig)}/manifest.json`;
               document.location.href = manifestUrl.value;
             }catch(err){
               error.value = err.message || err;

@@ -1,6 +1,5 @@
 import {createHash} from 'crypto';
 import {ERROR} from './const.js';
-import {wait} from '../util.js';
 
 export default class DebridLink {
 
@@ -118,7 +117,6 @@ export default class DebridLink {
     const data = await res.json();
 
     if(!data.success){
-      console.log(data);
       switch(data.error || ''){
         case 'badToken':
           throw new Error(ERROR.EXPIRED_API_KEY);

@@ -1,7 +1,5 @@
 import {createHash} from 'crypto';
 import {ERROR} from './const.js';
-import {wait} from '../util.js';
-import {basename} from 'path';
 
 export default class Premiumize {
 
